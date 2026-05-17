@@ -269,6 +269,23 @@ def aiBridgePackDir = layout.buildDirectory.dir('ai-bridge-pack').get().asFile
 def aiBridgeArchive = new File(aiBridgePackDir, 'ai-bridge.zip')
 def aiBridgeHashFile = new File(aiBridgePackDir, 'ai-bridge.hash')
 
+// Vendored auto-cli bundle (offline-installable into ~/.claude/ and ~/.codex/)
+def autoCliBundleDir = file("auto-cli-bundle")
+def autoCliPackDir = layout.buildDirectory.dir('auto-cli-pack').get().asFile
+def autoCliArchive = new File(autoCliPackDir, 'auto-cli.zip')
+def autoCliHashFile = new File(autoCliPackDir, 'auto-cli.hash')
+def autoCliVersionFile = new File(autoCliPackDir, 'auto-cli.version')
+
+// Read auto-cli source version from vendored source-package.json (if present)
+def autoCliVersion = '0.0.0-unknown'
+def autoCliSourcePackage = new File(autoCliBundleDir, 'source-package.json')
+if (autoCliSourcePackage.exists()) {
+    def match = (autoCliSourcePackage.text =~ /"version"\s*:\s*"([^"]+)"/)
+    if (match) {
+        autoCliVersion = match[0][1]
+    }
+}
+
 // Build webview automatically
 def webviewDir = file('webview')
 def requestedTasks = gradle.startParameter.taskNames.collect { it.toLowerCase() }
@@ -450,16 +467,70 @@ tasks.register('packageAiBridge', Exec) {
 // Extract plugin name
 def pluginName = project.name
 
+// Package vendored auto-cli into auto-cli.zip (offline-installable into ~/.claude/ and ~/.codex/)
+tasks.register('packageAutoCli', Zip) {
+    onlyIf { autoCliBundleDir.exists() }
+
+    archiveFileName = 'auto-cli.zip'
+    destinationDirectory = autoCliPackDir
+
+    from(autoCliBundleDir) {
+        // Exclude vendoring artifacts that should not ship to users
+        exclude 'source-package.json'
+        exclude 'AUTO-CLI-LICENSE'
+        exclude '**/.DS_Store'
+        exclude '**/node_modules/**'
+    }
+
+    doFirst {
+        autoCliPackDir.mkdirs()
+        if (autoCliArchive.exists()) {
+            autoCliArchive.delete()
+        }
+        if (!autoCliBundleDir.exists()) {
+            throw new GradleException(
+                "auto-cli-bundle/ is missing. Run: bash scripts/sync-auto-cli-bundle.sh"
+            )
+        }
+    }
+
+    doLast {
+        if (!autoCliArchive.exists()) {
+            throw new GradleException("Packaging failed: auto-cli.zip was not generated")
+        }
+        println "auto-cli.zip created: ${autoCliArchive.absolutePath}"
+        println "  Size: ${autoCliArchive.length() / 1024} KB"
+        println "  Version: ${autoCliVersion}"
+
+        // Generate auto-cli.hash (SHA-256) and auto-cli.version files
+        def digest = java.security.MessageDigest.getInstance('SHA-256')
+        autoCliArchive.withInputStream { is ->
+            byte[] buffer = new byte[8192]
+            int read
+            while ((read = is.read(buffer)) != -1) {
+                digest.update(buffer, 0, read)
+            }
+        }
+        def hashHex = digest.digest().collect { String.format('%02x', it) }.join('')
+        autoCliHashFile.text = hashHex
+        autoCliVersionFile.text = autoCliVersion
+        println "auto-cli.hash: ${hashHex}"
+    }
+}
+
 tasks.matching { it.name.startsWith('prepareSandbox') }.configureEach {
-    dependsOn('buildWebview', 'packageAiBridge')
+    dependsOn('buildWebview', 'packageAiBridge', 'packageAutoCli')
     // Declare ai-bridge files as task inputs so changes to JS source
     // invalidate the UP-TO-DATE check and ensure doLast (copy/cleanup) runs.
-    inputs.files(aiBridgeArchive, aiBridgeHashFile)
+    inputs.files(aiBridgeArchive, aiBridgeHashFile, autoCliArchive, autoCliHashFile, autoCliVersionFile)
     def sandboxRootProvider = layout.buildDirectory.dir('idea-sandbox')
     // Capture needed file references during configuration phase
     def archiveSource = aiBridgeArchive
     def hashSource = aiBridgeHashFile
     def bridgeDir = aiBridgeDir
+    def autoCliArchiveSource = autoCliArchive
+    def autoCliHashSource = autoCliHashFile
+    def autoCliVersionSource = autoCliVersionFile
 
     doLast {
         if (!bridgeDir.exists() && !archiveSource.exists()) {
@@ -511,19 +582,38 @@ tasks.matching { it.name.startsWith('prepareSandbox') }.configureEach {
             }
 
             println "✓ ai-bridge.zip copied to: ${archiveTarget.absolutePath}"
+
+            // Also copy auto-cli.zip + hash + version (for offline installation into ~/.claude/)
+            if (autoCliArchiveSource.exists()) {
+                def autoCliArchiveTarget = new File(pluginDir, 'auto-cli.zip')
+                def autoCliHashTarget = new File(pluginDir, 'auto-cli.hash')
+                def autoCliVersionTarget = new File(pluginDir, 'auto-cli.version')
+
+                ant.delete(file: autoCliArchiveTarget, failonerror: false)
+                ant.delete(file: autoCliHashTarget, failonerror: false)
+                ant.delete(file: autoCliVersionTarget, failonerror: false)
+                ant.copy(file: autoCliArchiveSource, todir: pluginDir)
+                if (autoCliHashSource.exists()) {
+                    ant.copy(file: autoCliHashSource, todir: pluginDir)
+                }
+                if (autoCliVersionSource.exists()) {
+                    ant.copy(file: autoCliVersionSource, todir: pluginDir)
+                }
+                println "auto-cli.zip copied to: ${autoCliArchiveTarget.absolutePath}"
+            }
         }
     }
 }
 
 // Configure tasks after prepareSandbox to ensure ai-bridge.zip is included
 tasks.matching { it.name == 'preparePluginForDistribution' || it.name == 'composedJar' }.configureEach {
-    dependsOn('packageAiBridge')
+    dependsOn('packageAiBridge', 'packageAutoCli')
 }
 
 tasks.named('buildPlugin') {
-    dependsOn('packageAiBridge', 'checkstyleMain')
-    // Invalidate UP-TO-DATE when ai-bridge.zip content changes.
-    inputs.files(aiBridgeArchive, aiBridgeHashFile)
+    dependsOn('packageAiBridge', 'packageAutoCli', 'checkstyleMain')
+    // Invalidate UP-TO-DATE when ai-bridge.zip or auto-cli.zip content changes.
+    inputs.files(aiBridgeArchive, aiBridgeHashFile, autoCliArchive, autoCliHashFile, autoCliVersionFile)
 
     doLast {
         // Unzip the plugin zip, add ai-bridge.zip and ai-bridge.hash, then repackage
@@ -545,6 +635,17 @@ tasks.named('buildPlugin') {
                     from aiBridgeArchive
                     from aiBridgeHashFile
                     into pluginDir
+                }
+
+                // Also include auto-cli bundle (zip + hash + version) for offline install
+                if (autoCliArchive.exists()) {
+                    copy {
+                        from autoCliArchive
+                        from autoCliHashFile
+                        from autoCliVersionFile
+                        into pluginDir
+                    }
+                    println "Added auto-cli.zip (v${autoCliVersion}) to plugin package"
                 }
 
                 // Delete searchableOptions jar if present

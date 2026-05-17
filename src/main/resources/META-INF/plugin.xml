@@ -75,6 +75,9 @@
         <!-- Pre-extract AI Bridge on project open to avoid EDT freeze -->
         <postStartupActivity implementation="com.github.claudecodegui.startup.BridgePreloader"/>
 
+        <!-- Deploy vendored auto-cli bundle into ~/.claude/ on first launch (offline-friendly) -->
+        <postStartupActivity implementation="com.github.claudecodegui.startup.AutoCliBundlePreloader"/>
+
         <!-- Cleanup old ai-bridge cache when plugin version changes -->
         <postStartupActivity implementation="com.github.claudecodegui.startup.PluginUpdateListener"/>
 
